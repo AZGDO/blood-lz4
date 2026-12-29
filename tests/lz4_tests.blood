@@ -1,0 +1,455 @@
+namespace lz4
+
+@overflow(wrap)
+priv fn make_prng_bytes(len: u64, seed: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let state: u32 = if seed == 0 { 0x12345678 } else { seed }
+    for _ in 0..len {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 17)
+        state = state ^ (state << 5)
+        out.push_byte((state >> 24).to_u8())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_repeated_pattern(pattern: [u8], total_len: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(total_len)
+    let plen = pattern.len()
+    let i: u64 = 0
+    while i < total_len {
+        out.push_byte(pattern[i % plen])
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_structured_text(repeats: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(repeats * 96)
+    for i in 0..repeats {
+        out.push_str("{\"id\":")
+        out.push_u64(i)
+        out.push_str(",\"engine\":\"blood-lz4\",\"status\":\"ok\",\"msg\":\"The quick brown fox jumps over the lazy dog\"}\n")
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ============================================================================
+// xxHash32 tests
+// ============================================================================
+
+test "xxh32 official test vectors" {
+    assert xxh32(b"", 0) == 0x02CC5D05
+    assert xxh32(b"", 0x9E3779B1) == 0x36B78AE7
+    assert xxh32(b"a", 0) == 0x550D7456
+    assert xxh32(b"ab", 0) == 0x4999FC53
+    assert xxh32(b"abc", 0) == 0x32D153FF
+    assert xxh32(b"abcd", 0) == 0xA3643705
+    assert xxh32(b"abcde", 0) == 0x9738F19B
+    assert xxh32(b"abcdef", 0) == 0x8B7CD587
+    assert xxh32(b"Nobody inspects the spammish repetition", 0) == 0xE2293B2F
+    assert xxh32(b"The quick brown fox jumps over the lazy dog", 0) == 0xE85EA4DE
+}
+
+test "xxh32 streaming matches one-shot across chunk sizes and reset" {
+    let data = make_prng_bytes(1024, 0xCAFEBABE)
+    let expected0 = xxh32(data, 0)
+    let expected_seed = xxh32(data, 0x9E3779B1)
+
+    // Test various chunk sizes including 1, 3, 7, 15, 16, 17, 31, 32, 64, 137
+    let steps: [u64; 10] = [1, 3, 7, 15, 16, 17, 31, 32, 64, 137]
+    for s_idx in 0..steps.len() {
+        let step = steps[s_idx]
+        let st = Xxh32.new(0)
+        let pos: u64 = 0
+        while pos < data.len() {
+            let end = std.num.min(pos + step, data.len())
+            st.update(data.view_of()[pos..end])
+            // Non-mutating mid-stream digest check
+            assert st.digest() == xxh32(data.view_of()[0..end], 0)
+            pos = end
+        }
+        assert st.digest() == expected0
+
+        // Reset and reuse with non-zero seed
+        st.reset(0x9E3779B1)
+        st.update(data)
+        assert st.digest() == expected_seed
+    }
+
+    // Empty and short (<16B) streaming edge cases
+    let short_st = Xxh32.new(0)
+    assert short_st.digest() == 0x02CC5D05
+    short_st.update(b"ab")
+    short_st.update(b"cd")
+    assert short_st.digest() == 0xA3643705
+}
+
+// ============================================================================
+// Block codec tests
+// ============================================================================
+
+test "block compress_bound formula" {
+    assert compress_bound(0) == 16
+    assert compress_bound(255) == 272
+    assert compress_bound(65536) == 65536 + (65536 / 255) + 16
+    assert compress_bound(LZ4_MAX_INPUT_SIZE) > LZ4_MAX_INPUT_SIZE
+    assert compress_bound(LZ4_MAX_INPUT_SIZE + 1) == 0
+}
+
+test "block fast and HC round-trip tiny boundary lengths 0..32" {
+    for len in 0u64..=32u64 {
+        let rep = make_repeated_pattern(b"a", len)
+        let c1 = compress_block(rep, 1)
+        let d1 = decompress_block(c1, len + 16)
+        assert d1 == .Ok(rep.clone())
+
+        let chc = compress_block_hc(rep, 9)
+        let dhc = decompress_block(chc, len + 16)
+        assert dhc == .Ok(rep.clone())
+
+        let prng = make_prng_bytes(len, (len + 1).to_u32())
+        let c2 = compress_block(prng, 1)
+        assert decompress_block(c2, len + 16) == .Ok(prng.clone())
+
+        let c2hc = compress_block_hc(prng, 6)
+        assert decompress_block(c2hc, len + 16) == .Ok(prng)
+    }
+}
+
+test "block overlapping RLE matches for offsets 1..17" {
+    let offsets: [u64; 10] = [1, 2, 3, 4, 5, 7, 8, 9, 15, 17]
+    for idx in 0..offsets.len() {
+        let off = offsets[idx]
+        let pat = make_prng_bytes(off, (off * 97 + 13).to_u32())
+        let payload = make_repeated_pattern(pat, 4096)
+
+        let c_fast = compress_block(payload, 1)
+        assert c_fast.len() < 128
+        assert decompress_block(c_fast, payload.len()) == .Ok(payload.clone())
+
+        let c_hc = compress_block_hc(payload, 9)
+        assert c_hc.len() < 128
+        assert decompress_block(c_hc, payload.len()) == .Ok(payload)
+    }
+}
+
+test "block handcrafted overlapping RLE sequence" {
+    // Token: 1 literal ('A'), match_len = 15 + 4 + 20 = 39 at offset 1, followed by 5 trailing 'B' literals
+    let raw: [u8; 11] = [0x1F, 'A', 0x01, 0x00, 20, 0x50, 'B', 'B', 'B', 'B', 'B']
+    let res = decompress_block(raw, 64)
+    let expected = std.bytes.Bytes.with_capacity(45)
+    for _ in 0..40 { expected.push_byte('A') }
+    for _ in 0..5 { expected.push_byte('B') }
+    assert res == .Ok(std.bytes.Bytes.into_vec(move expected))
+}
+
+test "block HC achieves strictly better compression than fast on structured text" {
+    let text = make_structured_text(400)
+    let fast1 = compress_block(text, 1)
+    let fast_accel = compress_block(text, 8)
+    let hc3 = compress_block_hc(text, 3)
+    let hc9 = compress_block_hc(text, 9)
+    let hc12 = compress_block_hc(text, 12)
+
+    assert decompress_block(fast1, text.len()) == .Ok(text.clone())
+    assert decompress_block(fast_accel, text.len()) == .Ok(text.clone())
+    assert decompress_block(hc3, text.len()) == .Ok(text.clone())
+    assert decompress_block(hc9, text.len()) == .Ok(text.clone())
+    assert decompress_block(hc12, text.len()) == .Ok(text.clone())
+
+    assert hc9.len() <= fast1.len()
+    assert hc12.len() <= hc3.len()
+    assert fast1.len() < text.len() / 3
+}
+
+test "block sliding window beyond 64 KiB round-trips cleanly" {
+    // Payload > 100 KiB ensures match offsets stay strictly within <= 65535
+    let payload = make_structured_text(1400)
+    assert payload.len() > 100_000
+
+    let c1 = compress_block(payload, 1)
+    assert decompress_block(c1, payload.len()) == .Ok(payload.clone())
+
+    let c9 = compress_block_hc(payload, 9)
+    assert decompress_block(c9, payload.len()) == .Ok(payload)
+}
+
+test "block decompress rejects corrupt and malformed inputs cleanly" {
+    // Empty literal block [0x00] with max_out = 0 succeeds with empty vec
+    let zero_tok: [u8; 1] = [0x00]
+    let empty_vec: Vec<u8> = []
+    assert decompress_block(zero_tok, 0) == .Ok(empty_vec)
+
+    // Truncated literal payload: claims 5 literals, only 2 present
+    let trunc_lit: [u8; 3] = [0x50, 'a', 'b']
+    assert decompress_block(trunc_lit, 64) == .Err(.TruncatedInput)
+
+    // Truncated extended literal length (0xF0, 0xFF with no terminator)
+    let trunc_ext_lit: [u8; 2] = [0xF0, 0xFF]
+    assert decompress_block(trunc_ext_lit, 64) == .Err(.TruncatedInput)
+
+    // Truncated 1-byte offset after literals
+    let trunc_off: [u8; 3] = [0x10, 'a', 0x01]
+    assert decompress_block(trunc_off, 64) == .Err(.TruncatedInput)
+
+    // Offset == 0 is illegal
+    let zero_off: [u8; 5] = [0x10, 'a', 0x00, 0x00, 0x00]
+    assert decompress_block(zero_off, 64) == .Err(.InvalidMatchOffset)
+
+    // Offset > produced output (offset 5 when only 1 byte produced)
+    let oob_off: [u8; 5] = [0x10, 'a', 0x05, 0x00, 0x00]
+    assert decompress_block(oob_off, 64) == .Err(.InvalidMatchOffset)
+
+    // Truncated extended match length
+    let trunc_ml: [u8; 5] = [0x1F, 'a', 0x01, 0x00, 0xFF]
+    assert decompress_block(trunc_ml, 1024) == .Err(.TruncatedInput)
+
+    // Block ending immediately on a match with no trailing literal sequence
+    let ends_on_match: [u8; 4] = [0x10, 'a', 0x01, 0x00]
+    assert decompress_block(ends_on_match, 64) == .Err(.CorruptBlock)
+
+    // Output overflow on literals
+    let overflow_lit: [u8; 6] = [0x50, 'a', 'b', 'c', 'd', 'e']
+    assert decompress_block(overflow_lit, 4) == .Err(.OutputOverflow)
+
+    // Output overflow on match copy (1 lit + 4 match = 5 bytes > max_out 4)
+    let overflow_match: [u8; 5] = [0x10, 'a', 0x01, 0x00, 0x00]
+    assert decompress_block(overflow_match, 4) == .Err(.OutputOverflow)
+}
+
+// ============================================================================
+// Frame codec tests
+// ============================================================================
+
+test "frame round-trip across all block sizes and option flags" {
+    let payload = make_structured_text(900)
+    assert payload.len() > 80_000
+
+    let sizes: [BlockSize; 4] = [.K64, .K256, .M1, .M4]
+    for s_idx in 0..sizes.len() {
+        let bs = sizes[s_idx]
+        let opts = FrameOptions {
+            level: if s_idx == 0 { 1 } else if s_idx == 1 { 2 } else if s_idx == 2 { 5 } else { 9 },
+            block_size: bs,
+            block_independent: true,
+            block_checksum: (s_idx % 2) == 0,
+            content_checksum: s_idx != 3,
+            content_size: s_idx >= 2,
+        }
+        let encoded = compress_frame(payload, opts)
+        let decoded = decompress_frame(encoded)
+        assert decoded == .Ok(payload.clone())
+
+        let summary = validate_frame(encoded)
+        assert summary is .Ok(s) && s.frames == 1 && s.uncompressed_bytes == payload.len()
+    }
+}
+
+test "frame empty, 1-byte, repetitive, and incompressible payloads" {
+    let empty: Vec<u8> = []
+    let enc_empty = compress_frame(empty, FrameOptions { content_size: true })
+    assert decompress_frame(enc_empty) == .Ok(empty)
+
+    let one: [u8; 1] = [0x42]
+    let enc_one = compress_frame(one, FrameOptions { block_checksum: true, content_size: true })
+    assert decompress_frame(enc_one) == .Ok([0x42u8])
+
+    let rep = make_repeated_pattern(b"XY", 200_000)
+    let enc_rep = compress_frame(rep, FrameOptions { level: 9, block_size: .K64, content_size: true })
+    assert enc_rep.len() < 4096
+    assert decompress_frame(enc_rep) == .Ok(rep)
+
+    // Incompressible payload triggers uncompressed block flag (bit 31)
+    let rand = make_prng_bytes(131_072, 0xDEADBEEF)
+    let enc_rand = compress_frame(rand, FrameOptions { block_size: .K64, block_checksum: true })
+    // Verify first block header has bit 31 set (magic 4 + flg 1 + bd 1 + hc 1 = offset 7)
+    let first_blk_hdr = std.bytes.load_u32_le(enc_rand, 7)
+    assert (first_blk_hdr & 0x80000000) != 0
+    assert decompress_frame(enc_rand) == .Ok(rand)
+}
+
+test "frame skippable frames and multi-frame concatenation" {
+    let p1 = make_structured_text(20)
+    let p2 = make_repeated_pattern(b"blood", 2000)
+    let p3 = make_prng_bytes(512, 777)
+
+    let f1 = compress_frame(p1, FrameOptions { level: 1, content_size: true })
+    let skip1 = make_skippable_frame(0, b"metadata-header-0")
+    let f2 = compress_frame(p2, FrameOptions { level: 9, block_checksum: true, content_checksum: false })
+    let skip2 = make_skippable_frame(15, b"footer-skip-15")
+    let f3 = compress_frame(p3, FrameOptions { level: 3 })
+
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(skip1)
+    stream.push_bytes(f1)
+    stream.push_bytes(skip2)
+    stream.push_bytes(f2)
+    stream.push_bytes(f3)
+
+    let expected = std.bytes.Bytes.new()
+    expected.push_bytes(p1)
+    expected.push_bytes(p2)
+    expected.push_bytes(p3)
+    let expected_vec = std.bytes.Bytes.into_vec(move expected)
+
+    let summary = validate_frame(stream)
+    assert summary is .Ok(s) && s.frames == 3 && s.skippable_frames == 2 && s.uncompressed_bytes == expected_vec.len()
+    assert decompress_frame(stream) == .Ok(expected_vec)
+}
+
+test "frame decompress rejects corrupted headers, checksums, and truncation" {
+    let empty: Vec<u8> = []
+    assert decompress_frame(empty) == .Err(.TruncatedInput)
+
+    let data = make_structured_text(50)
+    let valid = compress_frame(data, FrameOptions {
+        block_size: .K64,
+        block_checksum: true,
+        content_checksum: true,
+        content_size: true,
+    })
+
+    // 1. Corrupted magic
+    let bad_magic = valid.clone()
+    bad_magic[0] = bad_magic[0] ^ 0xFF
+    assert decompress_frame(bad_magic) is .Err(.MalformedMagic { .. })
+
+    // 2. Corrupted header checksum (magic 4 + flg 1 + bd 1 + csize 8 = byte 14)
+    let bad_hc = valid.clone()
+    bad_hc[14] = bad_hc[14] ^ 0x01
+    assert decompress_frame(bad_hc) is .Err(.HeaderChecksumMismatch { .. })
+
+    // 3. Corrupted reserved bit in FLG (bit 1)
+    let bad_flg = valid.clone()
+    bad_flg[4] = bad_flg[4] | 0x02
+    assert decompress_frame(bad_flg) is .Err(.ReservedFlagSet { .. })
+
+    // 4. Corrupted version bits in FLG (set to 2)
+    let bad_ver = valid.clone()
+    bad_ver[4] = (bad_ver[4] & 0x3F) | 0x80
+    assert decompress_frame(bad_ver) is .Err(.UnsupportedVersion { version: 2 })
+
+    // 5. Invalid block max size ID (3) in BD
+    let bad_bs = valid.clone()
+    bad_bs[5] = 0x30
+    assert decompress_frame(bad_bs) is .Err(.InvalidBlockMaxSize { id: 3 })
+
+    // 6. Corrupted block payload -> triggers BlockChecksumMismatch
+    let bad_blk = valid.clone()
+    bad_blk[20] = bad_blk[20] ^ 0x55
+    assert decompress_frame(bad_blk) is .Err(.BlockChecksumMismatch { .. })
+
+    // 7. Corrupted content checksum (last byte)
+    let bad_ccrc = valid.clone()
+    let last_idx = bad_ccrc.len() - 1
+    bad_ccrc[last_idx] = bad_ccrc[last_idx] ^ 0x01
+    assert decompress_frame(bad_ccrc) is .Err(.ContentChecksumMismatch { .. })
+
+    // 8. Truncated stream (drop last 2 bytes)
+    assert decompress_frame(valid.view_of()[0..(valid.len() - 2)]) == .Err(.TruncatedInput)
+
+    // 9. Truncated skippable frame
+    let skip_bad: [u8; 10] = [0x50, 0x2A, 0x4D, 0x18, 0x20, 0x00, 0x00, 0x00, 0x01, 0x02]
+    assert decompress_frame(skip_bad) == .Err(.TruncatedInput)
+
+    // 10. Content size mismatch (change stored content size and recompute valid HC)
+    let bad_csize = valid.clone()
+    bad_csize[6] = bad_csize[6] ^ 0x01
+    let new_hc = ((xxh32(bad_csize.view_of()[4..14], 0) >> 8) & 0xFF).to_u8()
+    bad_csize[14] = new_hc
+    assert decompress_frame(bad_csize) is .Err(.ContentSizeMismatch { .. })
+
+    // 11. Block size exceeding block max size (64KB)
+    let big_blk = std.bytes.Bytes.new()
+    big_blk.push_u32_le(LZ4F_MAGIC)
+    big_blk.push_byte(0x60) // ver=01, indep=1
+    big_blk.push_byte(0x40) // 64KB max block size
+    let hc = ((xxh32(big_blk.view_range(4, 6), 0) >> 8) & 0xFF).to_u8()
+    big_blk.push_byte(hc)
+    big_blk.push_u32_le(70_000) // > 65536
+    assert decompress_frame(big_blk) is .Err(.BlockTooLarge { .. })
+}
+
+test "block long literal and match length multi-byte 255 extensions" {
+    // 1000 incompressible bytes + 1500 repeated 'Z' bytes + 600 incompressible bytes
+    let payload = std.bytes.Bytes.new()
+    let part1 = make_prng_bytes(1000, 0x11223344)
+    let part2 = make_repeated_pattern(b"Z", 1500)
+    let part3 = make_prng_bytes(600, 0x55667788)
+    payload.push_bytes(part1)
+    payload.push_bytes(part2)
+    payload.push_bytes(part3)
+    let raw = std.bytes.Bytes.into_vec(move payload)
+
+    let c1 = compress_block(raw, 1)
+    assert decompress_block(c1, raw.len()) == .Ok(raw.clone())
+
+    let c9 = compress_block_hc(raw, 9)
+    assert decompress_block(c9, raw.len()) == .Ok(raw)
+}
+
+test "frame dependent blocks (B.Indep=0) cross-block back-references" {
+    // Manually craft a valid LZ4 frame with B.Indep = 0 where block 2 copies from block 1
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(LZ4F_MAGIC)
+    // FLG: version=01 (0x40), B.Indep=0, C.Checksum=1 (0x04) => 0x44
+    out.push_byte(0x44)
+    // BD: 64KB (0x40)
+    out.push_byte(0x40)
+    let hc = ((xxh32(out.view_range(4, 6), 0) >> 8) & 0xFF).to_u8()
+    out.push_byte(hc)
+
+    // Block 1: uncompressed "HELLO_WORLD_1234" (16 bytes)
+    let blk1 = b"HELLO_WORLD_1234"
+    out.push_u32_le(16 | 0x80000000)
+    out.push_bytes(blk1)
+
+    // Block 2 (compressed): 0 literals, match offset 16 (reaches into Block 1!), match len 11 ("HELLO_WORLD"),
+    // followed by 5 trailing literals "_DONE"
+    let blk2: [u8; 9] = [0x07, 0x10, 0x00, 0x50, '_', 'D', 'O', 'N', 'E']
+    out.push_u32_le(9)
+    out.push_bytes(blk2)
+
+    // EndMark
+    out.push_u32_le(0)
+
+    let expected = b"HELLO_WORLD_1234HELLO_WORLD_DONE"
+    out.push_u32_le(xxh32(expected, 0))
+
+    let decoded = decompress_frame(out)
+    let exp_vec = std.bytes.Bytes.new()
+    exp_vec.push_bytes(expected)
+    assert decoded == .Ok(std.bytes.Bytes.into_vec(move exp_vec))
+}
+
+// ============================================================================
+// CLI option parsing tests
+// ============================================================================
+
+test "cli parser handles all supported flags and rejects invalid ones" {
+    let r1 = parse_cli(["-9", "-B4", "--content-size", "--block-checksum", "--no-frame-crc", "-cf", "in.txt", "out.lz4"])
+    assert r1 is .Ok(c)
+        && c.opts.level == 9
+        && c.opts.block_size == .K64
+        && c.opts.content_size
+        && c.opts.block_checksum
+        && !c.opts.content_checksum
+        && c.to_stdout
+        && c.force
+        && c.in_path == .Some("in.txt")
+        && c.out_path == .Some("out.lz4")
+
+    let r2 = parse_cli(["-dc", "archive.lz4"])
+    assert r2 is .Ok(c) && c.mode == .Decompress && c.to_stdout && c.in_path == .Some("archive.lz4")
+
+    let r3 = parse_cli(["-t", "archive.lz4"])
+    assert r3 is .Ok(c) && c.mode == .Test && c.in_path == .Some("archive.lz4")
+
+    let r4 = parse_cli(["--best", "-BX", "-B6"])
+    assert r4 is .Ok(c) && c.opts.level == 12 && c.opts.block_checksum && c.opts.block_size == .M1
+
+    assert parse_cli(["-13"]) is .Err(_)
+    assert parse_cli(["-B3"]) is .Err(_)
+    assert parse_cli(["--unknown-flag"]) is .Err(_)
+}

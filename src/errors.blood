@@ -1,0 +1,40 @@
+namespace lz4
+
+/// Errors returned by LZ4 block and frame codecs.
+@derive(Copy, Eq, Show)
+pub enum Lz4Error {
+    MalformedMagic { magic: u32 }
+    UnsupportedVersion { version: u8 }
+    ReservedFlagSet { byte: u8 }
+    InvalidBlockMaxSize { id: u8 }
+    HeaderChecksumMismatch { expected: u8, actual: u8 }
+    BlockChecksumMismatch { expected: u32, actual: u32 }
+    ContentChecksumMismatch { expected: u32, actual: u32 }
+    ContentSizeMismatch { expected: u64, actual: u64 }
+    BlockTooLarge { size: u64, max_size: u64 }
+    TruncatedInput
+    OutputOverflow
+    InvalidMatchOffset
+    CorruptBlock
+    InputTooLarge
+}
+
+/// Human-readable error message for CLI and diagnostic reporting.
+pub fn Lz4Error.message(e: Lz4Error) -> str {
+    match e {
+        .MalformedMagic { magic } => "malformed LZ4 frame magic: $magic",
+        .UnsupportedVersion { version } => "unsupported LZ4 frame version: $version",
+        .ReservedFlagSet { byte } => "reserved flag bit set in frame header byte: $byte",
+        .InvalidBlockMaxSize { id } => "invalid LZ4 block max size id: $id",
+        .HeaderChecksumMismatch { expected, actual } => "header checksum mismatch (expected $expected, got $actual)",
+        .BlockChecksumMismatch { expected, actual } => "block checksum mismatch (expected $expected, got $actual)",
+        .ContentChecksumMismatch { expected, actual } => "content checksum mismatch (expected $expected, got $actual)",
+        .ContentSizeMismatch { expected, actual } => "content size mismatch (expected $expected, got $actual)",
+        .BlockTooLarge { size, max_size } => "block size $size exceeds maximum $max_size",
+        .TruncatedInput => "truncated LZ4 input",
+        .OutputOverflow => "decompressed output exceeds maximum allowed size",
+        .InvalidMatchOffset => "invalid LZ4 match offset",
+        .CorruptBlock => "corrupt LZ4 compressed block",
+        .InputTooLarge => "input exceeds LZ4 maximum block size",
+    }
+}

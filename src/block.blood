@@ -1,0 +1,568 @@
+namespace lz4
+
+// LZ4 Block Format constants reconstructed from /opt/homebrew/bin/lz4
+// (_LZ4_compressBound, _LZ4_compress_fast_extState_fastReset, _LZ4_compress_HC_extStateHC)
+pub const LZ4_MIN_MATCH: u64 = 4
+pub const LZ4_LAST_LITERALS: u64 = 5
+pub const LZ4_MF_LIMIT: u64 = 12
+pub const LZ4_MAX_DISTANCE: u64 = 65535
+pub const LZ4_MAX_INPUT_SIZE: u64 = 0x7E000000
+
+const LZ4_HASH_PRIME: u32 = 0x9E3779B1
+const LZ4_SKIP_TRIGGER: u32 = 6
+const HC_HASH_LOG: u32 = 15
+const HC_HASH_SHIFT: u32 = 17
+const HC_CHAIN_MASK: u64 = 0xFFFF
+const HC_SUFFICIENT_LEN: u64 = 1024
+
+/// Worst-case compressed block size for an input of `input_size` bytes.
+/// Returns `0` if `input_size > LZ4_MAX_INPUT_SIZE`.
+pub fn compress_bound(input_size: u64) -> u64 {
+    if input_size > LZ4_MAX_INPUT_SIZE {
+        0
+    } else {
+        input_size + (input_size / 255) + 16
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn lz4_hash(val: u32, shift: u32) -> u64 {
+    ((val * LZ4_HASH_PRIME) >> shift).to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn count_match(src: [u8], p1_start: u64, p2_start: u64, limit: u64) -> u64 {
+    let p1 = p1_start
+    let p2 = p2_start
+    while p2 + 8 <= limit {
+        let diff = std.bytes.load_u64_le(src, p1) ^ std.bytes.load_u64_le(src, p2)
+        if diff != 0 {
+            return (p2 - p2_start) + (diff.trailing_zeros() >> 3)
+        }
+        p1 += 8
+        p2 += 8
+    }
+    while p2 < limit && src[p1] == src[p2] {
+        p1 += 1
+        p2 += 1
+    }
+    p2 - p2_start
+}
+
+@inline
+priv fn emit_ext_len(mut out: std.bytes.Bytes, len: u64) {
+    let rem = len
+    while rem >= 255 {
+        out.push_byte(255)
+        rem -= 255
+    }
+    out.push_byte(rem.to_u8())
+}
+
+@inline
+priv fn emit_sequence(
+    mut out: std.bytes.Bytes,
+    src: [u8],
+    anchor: u64,
+    ip: u64,
+    offset: u64,
+    match_len: u64,
+) {
+    let lit_len = ip - anchor
+    let ml_code = match_len - LZ4_MIN_MATCH
+    let tok_lit: u8 = if lit_len >= 15 { 15 } else { lit_len.to_u8() }
+    let tok_ml: u8 = if ml_code >= 15 { 15 } else { ml_code.to_u8() }
+    out.push_byte((tok_lit << 4) | tok_ml)
+    if lit_len >= 15 {
+        emit_ext_len(mut out, lit_len - 15)
+    }
+    if lit_len > 0 {
+        out.push_bytes(src[anchor..ip])
+    }
+    out.push_u16_le(offset.to_u16())
+    if ml_code >= 15 {
+        emit_ext_len(mut out, ml_code - 15)
+    }
+}
+
+@inline
+priv fn emit_last_literals(mut out: std.bytes.Bytes, src: [u8], anchor: u64) {
+    let lit_len = src.len() - anchor
+    let tok_lit: u8 = if lit_len >= 15 { 15 } else { lit_len.to_u8() }
+    out.push_byte(tok_lit << 4)
+    if lit_len >= 15 {
+        emit_ext_len(mut out, lit_len - 15)
+    }
+    if lit_len > 0 {
+        out.push_bytes(src[anchor..src.len()])
+    }
+}
+
+/// Fast hash-table LZ4 block compressor with configurable hash log (12 = 16 KiB, 14 = 64 KiB).
+@overflow(wrap)
+priv fn compress_block_fast_impl(src: [u8], acceleration: u32, hash_log: u32) -> Vec<u8> {
+    let src_len = src.len()
+    if src_len == 0 { return [] }
+
+    let out = std.bytes.Bytes.with_capacity(compress_bound(src_len))
+    if src_len < 13 {
+        emit_last_literals(mut out, src, 0)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    let accel: u32 = if acceleration < 1 {
+        1
+    } else if acceleration > 65537 {
+        65537
+    } else {
+        acceleration
+    }
+
+    let hash_size: u64 = 1u64 << hash_log.to_u64()
+    let hash_shift: u32 = 32 - hash_log
+    let table: Vec<u32> = Vec.filled(hash_size, 0u32)
+
+    let mf_limit = src_len - LZ4_MF_LIMIT
+    let match_limit = src_len - LZ4_LAST_LITERALS
+
+    // Seed position 0 into hash table
+    let h0 = lz4_hash(std.bytes.load_u32_le(src, 0), hash_shift)
+    table[h0] = 0
+
+    let ip: u64 = 1
+    let anchor: u64 = 0
+
+    while ip <= mf_limit {
+        let search_nb: u32 = accel << LZ4_SKIP_TRIGGER
+        let found = false
+        let ref_pos: u64 = 0
+
+        while ip <= mf_limit {
+            let cur_val = std.bytes.load_u32_le(src, ip)
+            let h = lz4_hash(cur_val, hash_shift)
+            let cand = table[h].to_u64()
+            table[h] = ip.to_u32()
+
+            if cand < ip && (ip - cand) <= LZ4_MAX_DISTANCE && std.bytes.load_u32_le(src, cand) == cur_val {
+                ref_pos = cand
+                found = true
+                break
+            }
+
+            let step = (search_nb >> LZ4_SKIP_TRIGGER).to_u64()
+            search_nb += 1
+            ip += step
+        }
+
+        if !found { break }
+
+        // Extend match backwards while literals before ip also match
+        while ip > anchor && ref_pos > 0 && src[ip - 1] == src[ref_pos - 1] {
+            ip -= 1
+            ref_pos -= 1
+        }
+
+        let extra = count_match(src, ref_pos + LZ4_MIN_MATCH, ip + LZ4_MIN_MATCH, match_limit)
+        let match_len = LZ4_MIN_MATCH + extra
+        let offset = ip - ref_pos
+
+        emit_sequence(mut out, src, anchor, ip, offset, match_len)
+
+        ip += match_len
+        anchor = ip
+
+        if ip > mf_limit { break }
+
+        // Index ip - 2 just like reference LZ4_compress_generic
+        let prev_pos = ip - 2
+        let ph = lz4_hash(std.bytes.load_u32_le(src, prev_pos), hash_shift)
+        table[ph] = prev_pos.to_u32()
+    }
+
+    emit_last_literals(mut out, src, anchor)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Fast LZ4 block compression (12-bit hash table, 64 KiB sliding window).
+/// `acceleration == 1` is default fast mode; higher values skip more aggressively on misses.
+pub fn compress_block(src: [u8], acceleration: u32) -> Vec<u8> {
+    compress_block_fast_impl(src, acceleration, 12)
+}
+
+/// Fast LZ4 block compression with a larger 14-bit hash table (used for level 2).
+priv fn compress_block_fast_wide(src: [u8], acceleration: u32) -> Vec<u8> {
+    compress_block_fast_impl(src, acceleration, 14)
+}
+
+priv fn hc_max_attempts(level: u32) -> u32 {
+    if level <= 3 {
+        8
+    } else if level == 4 {
+        16
+    } else if level == 5 {
+        32
+    } else if level == 6 {
+        64
+    } else if level == 7 {
+        128
+    } else if level == 8 {
+        256
+    } else if level == 9 {
+        512
+    } else if level == 10 {
+        1024
+    } else if level == 11 {
+        2048
+    } else {
+        4096
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hc_insert_up_to(
+    src: [u8],
+    mut hash_table: Vec<u32>,
+    mut chain_table: Vec<u16>,
+    mut next_to_insert: u64,
+    target_inclusive: u64,
+) {
+    let limit = if src.len() >= LZ4_MIN_MATCH { src.len() - LZ4_MIN_MATCH } else { 0 }
+    let end = if target_inclusive < limit { target_inclusive } else { limit }
+    while next_to_insert <= end {
+        let p = next_to_insert
+        let h = lz4_hash(std.bytes.load_u32_le(src, p), HC_HASH_SHIFT)
+        let prev_plus1 = hash_table[h].to_u64()
+        let delta: u16 = if prev_plus1 == 0 {
+            0
+        } else {
+            let d = p - (prev_plus1 - 1)
+            if d <= LZ4_MAX_DISTANCE { d.to_u16() } else { 0 }
+        }
+        chain_table[p & HC_CHAIN_MASK] = delta
+        hash_table[h] = (p + 1).to_u32()
+        next_to_insert += 1
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hc_find_longest(
+    src: [u8],
+    hash_table: [u32],
+    chain_table: [u16],
+    ip: u64,
+    match_limit: u64,
+    max_attempts: u32,
+    start_best: u64,
+) -> (u64, u64) {
+    if ip >= match_limit || start_best >= match_limit - ip {
+        return (0, 0)
+    }
+
+    let cur_val = std.bytes.load_u32_le(src, ip)
+    let h = lz4_hash(cur_val, HC_HASH_SHIFT)
+    let entry = hash_table[h].to_u64()
+    if entry == 0 {
+        return (0, 0)
+    }
+
+    let min_pos: u64 = if ip > LZ4_MAX_DISTANCE { ip - LZ4_MAX_DISTANCE } else { 0 }
+    let cand = entry - 1
+    let best_len = start_best
+    let best_ref: u64 = 0
+    let attempts = max_attempts
+
+    while cand >= min_pos && attempts > 0 {
+        attempts -= 1
+
+        if src[cand + best_len] == src[ip + best_len] && std.bytes.load_u32_le(src, cand) == cur_val {
+            let ml = LZ4_MIN_MATCH + count_match(src, cand + LZ4_MIN_MATCH, ip + LZ4_MIN_MATCH, match_limit)
+            if ml > best_len {
+                best_len = ml
+                best_ref = cand
+                if ip + best_len >= match_limit || best_len >= HC_SUFFICIENT_LEN {
+                    break
+                }
+            }
+        }
+
+        let delta = chain_table[cand & HC_CHAIN_MASK].to_u64()
+        if delta == 0 || delta > cand {
+            break
+        }
+        cand -= delta
+    }
+
+    if best_len > start_best {
+        (best_len, best_ref)
+    } else {
+        (0, 0)
+    }
+}
+
+/// LZ4-HC (High Compression) hash-chain block compressor for levels 3..=12.
+@overflow(wrap)
+pub fn compress_block_hc(src: [u8], level: u32) -> Vec<u8> {
+    let src_len = src.len()
+    if src_len == 0 { return [] }
+
+    let out = std.bytes.Bytes.with_capacity(compress_bound(src_len))
+    if src_len < 13 {
+        emit_last_literals(mut out, src, 0)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    let hash_size: u64 = 1u64 << HC_HASH_LOG.to_u64()
+    let hash_table: Vec<u32> = Vec.filled(hash_size, 0u32)
+    let chain_table: Vec<u16> = Vec.filled(65536, 0u16)
+
+    let max_attempts = hc_max_attempts(level)
+    let mf_limit = src_len - LZ4_MF_LIMIT
+    let match_limit = src_len - LZ4_LAST_LITERALS
+
+    let ip: u64 = 0
+    let anchor: u64 = 0
+    let next_to_insert: u64 = 0
+
+    while ip <= mf_limit {
+        if ip > 0 && next_to_insert < ip {
+            hc_insert_up_to(src, mut hash_table, mut chain_table, mut next_to_insert, ip - 1)
+        }
+
+        let found = hc_find_longest(src, hash_table, chain_table, ip, match_limit, max_attempts, 3)
+        let ml = found.0
+        let ref_pos = found.1
+
+        if ml == 0 {
+            ip += 1
+            continue
+        }
+
+        // Lazy match evaluation: check ip + 1 (and ip + 2 for deeper levels) for a longer match
+        while ml < HC_SUFFICIENT_LEN && ip + 1 <= mf_limit {
+            if next_to_insert <= ip {
+                hc_insert_up_to(src, mut hash_table, mut chain_table, mut next_to_insert, ip)
+            }
+            let next1 = hc_find_longest(src, hash_table, chain_table, ip + 1, match_limit, max_attempts, ml)
+            if next1.0 > ml {
+                ip += 1
+                ml = next1.0
+                ref_pos = next1.1
+                continue
+            }
+
+            if level >= 6 && ml < 64 && ip + 2 <= mf_limit {
+                if next_to_insert <= ip + 1 {
+                    hc_insert_up_to(src, mut hash_table, mut chain_table, mut next_to_insert, ip + 1)
+                }
+                let next2 = hc_find_longest(src, hash_table, chain_table, ip + 2, match_limit, max_attempts, ml + 1)
+                if next2.0 > ml + 1 {
+                    ip += 2
+                    ml = next2.0
+                    ref_pos = next2.1
+                    continue
+                }
+            }
+            break
+        }
+
+        emit_sequence(mut out, src, anchor, ip, ip - ref_pos, ml)
+        ip += ml
+        anchor = ip
+    }
+
+    emit_last_literals(mut out, src, anchor)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Dispatch block compression by level: 1 = fast (12-bit), 2 = fast (14-bit), 3..=12 = HC.
+priv fn compress_block_for_level(src: [u8], level: u32) -> Vec<u8> {
+    if level <= 1 {
+        compress_block(src, 1)
+    } else if level == 2 {
+        compress_block_fast_wide(src, 1)
+    } else {
+        compress_block_hc(src, level)
+    }
+}
+
+/// Bounds-checked LZ4 block decompression appending into `out`.
+/// `history_start` sets the earliest byte index in `out` reachable by match offsets:
+/// - Independent block: `history_start == out.len()`
+/// - Dependent (linked) frame block: `history_start == frame_start`
+@overflow(wrap)
+priv fn decompress_block_into(
+    src: [u8],
+    mut out: std.bytes.Bytes,
+    max_out: u64,
+    history_start: u64,
+) -> Result<u64, Lz4Error> {
+    let src_len = src.len()
+    if src_len == 0 {
+        return .Ok(0)
+    }
+
+    let ip: u64 = 0
+    let produced: u64 = 0
+    let init_chunk = std.num.max(src_len * 4, 256)
+    let next_chunk = std.num.min(max_out, std.num.min(init_chunk, 4_194_304))
+    let err: Option<Lz4Error> = .None
+
+    while ip < src_len {
+        let remaining_allowed = max_out - produced
+        let budget = std.num.min(remaining_allowed, next_chunk)
+        let needed_min: u64 = 0
+
+        let added = out.write_spare(budget) { mut w =>
+            let avail_out = remaining_allowed
+            while ip < src_len {
+                let seq_start = ip
+                let token = src[ip]
+                ip += 1
+
+                let lit_len = (token >> 4).to_u64()
+                if lit_len == 15 {
+                    let done = false
+                    while !done {
+                        if ip >= src_len {
+                            err = .Some(.TruncatedInput)
+                            break
+                        }
+                        let b = src[ip].to_u64()
+                        ip += 1
+                        if b == 255 && ip >= src_len {
+                            err = .Some(.TruncatedInput)
+                            break
+                        }
+                        if b > avail_out || lit_len > avail_out - b {
+                            err = .Some(.OutputOverflow)
+                            break
+                        }
+                        lit_len += b
+                        if b != 255 { done = true }
+                    }
+                    if err is .Some(_) { break }
+                }
+
+                if lit_len > src_len - ip {
+                    err = .Some(.TruncatedInput)
+                    break
+                }
+                if lit_len > avail_out {
+                    err = .Some(.OutputOverflow)
+                    break
+                }
+
+                let lit_start = ip
+                let lit_end = ip + lit_len
+
+                // Last sequence ends cleanly right after literals
+                if lit_end == src_len {
+                    if lit_len > w.remaining() {
+                        needed_min = lit_len
+                        ip = seq_start
+                        break
+                    }
+                    if lit_len > 0 {
+                        w.push_bytes(src[lit_start..lit_end])
+                    }
+                    ip = lit_end
+                    break
+                }
+
+                // Non-final sequence must have 2-byte little-endian offset
+                if src_len - lit_end < 2 {
+                    err = .Some(.TruncatedInput)
+                    break
+                }
+                let offset = src[lit_end].to_u64() | (src[lit_end + 1].to_u64() << 8)
+                ip = lit_end + 2
+
+                if offset == 0 {
+                    err = .Some(.InvalidMatchOffset)
+                    break
+                }
+                let hist_after_lit = (w.total_len() - history_start) + lit_len
+                if offset > hist_after_lit {
+                    err = .Some(.InvalidMatchOffset)
+                    break
+                }
+
+                let ml_low = (token & 0x0F).to_u64()
+                let match_len = ml_low + LZ4_MIN_MATCH
+                if ml_low == 15 {
+                    let done = false
+                    while !done {
+                        if ip >= src_len {
+                            err = .Some(.TruncatedInput)
+                            break
+                        }
+                        let b = src[ip].to_u64()
+                        ip += 1
+                        if b == 255 && ip >= src_len {
+                            err = .Some(.TruncatedInput)
+                            break
+                        }
+                        if b > avail_out || match_len > avail_out - b {
+                            err = .Some(.OutputOverflow)
+                            break
+                        }
+                        match_len += b
+                        if b != 255 { done = true }
+                    }
+                    if err is .Some(_) { break }
+                }
+
+                if match_len > avail_out - lit_len {
+                    err = .Some(.OutputOverflow)
+                    break
+                }
+
+                // A valid LZ4 block must end with a literals-only sequence, never right on a match
+                if ip == src_len {
+                    err = .Some(.CorruptBlock)
+                    break
+                }
+
+                let need = lit_len + match_len
+                if need > w.remaining() {
+                    needed_min = need
+                    ip = seq_start
+                    break
+                }
+
+                if lit_len > 0 {
+                    w.push_bytes(src[lit_start..lit_end])
+                }
+                w.copy_within(offset, match_len)
+                avail_out -= need
+            }
+        }
+
+        if err is .Some(e) {
+            return .Err(e)
+        }
+        produced += added
+
+        if ip < src_len {
+            let doubled = if next_chunk <= 2_097_152 { next_chunk * 2 } else { 4_194_304 }
+            next_chunk = std.num.max(doubled, needed_min)
+        }
+    }
+
+    .Ok(produced)
+}
+
+/// Safe, bounds-checked LZ4 block decompressor.
+/// Handles overlapping RLE-style matches (`offset < match_len`) and rejects malformed/truncated input.
+pub fn decompress_block(src: [u8], max_out: u64) -> Result<Vec<u8>, Lz4Error> {
+    let init_cap = std.num.min(max_out, std.num.min(std.num.max(src.len() * 4, 256), 65536))
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    match decompress_block_into(src, mut out, max_out, 0) {
+        .Ok(_) => .Ok(std.bytes.Bytes.into_vec(move out)),
+        .Err(e) => .Err(e),
+    }
+}

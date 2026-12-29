@@ -1,0 +1,365 @@
+namespace lz4
+
+// LZ4 Frame Format Specification v1.6.1 constants reconstructed from /opt/homebrew/bin/lz4
+// (_LZ4F_headerSize, _LZ4F_getBlockSize, _LZ4F_compressBegin_internal, _LZ4F_decompress)
+pub const LZ4F_MAGIC: u32 = 0x184D2204
+pub const LZ4F_SKIPPABLE_BASE: u32 = 0x184D2A50
+pub const LZ4F_SKIPPABLE_MASK: u32 = 0xFFFFFFF0
+const LZ4F_BLOCK_UNCOMPRESSED_FLAG: u32 = 0x80000000
+const LZ4F_BLOCK_SIZE_MASK: u32 = 0x7FFFFFFF
+const LZ4F_ENDMARK: u32 = 0x00000000
+
+/// LZ4 Frame maximum block size (`BD` field IDs 4..=7).
+@derive(Copy, Eq, Show)
+pub enum BlockSize {
+    K64
+    K256
+    M1
+    M4
+}
+
+/// Maximum uncompressed bytes per block for this `BlockSize`.
+pub fn BlockSize.max_bytes(bs: BlockSize) -> u64 {
+    match bs {
+        .K64 => 65_536,
+        .K256 => 262_144,
+        .M1 => 1_048_576,
+        .M4 => 4_194_304,
+    }
+}
+
+/// Encoded 3-bit `Block MaxSize` ID (4..=7) placed in bits 6..4 of the `BD` header byte.
+pub fn BlockSize.bd_id(bs: BlockSize) -> u8 {
+    match bs {
+        .K64 => 4,
+        .K256 => 5,
+        .M1 => 6,
+        .M4 => 7,
+    }
+}
+
+/// Decode a `Block MaxSize` ID (4..=7) into a `BlockSize`.
+pub fn BlockSize.from_id(id: u8) -> Result<BlockSize, Lz4Error> {
+    match id {
+        4 => .Ok(.K64),
+        5 => .Ok(.K256),
+        6 => .Ok(.M1),
+        7 => .Ok(.M4),
+        _ => .Err(.InvalidBlockMaxSize { id }),
+    }
+}
+
+/// Configuration options for LZ4 Frame compression.
+@derive(Copy, Eq, Show)
+pub struct FrameOptions {
+    pub level: u32 = 1
+    pub block_size: BlockSize = .M4
+    pub block_independent: bool = true
+    pub block_checksum: bool = false
+    pub content_checksum: bool = true
+    pub content_size: bool = false
+}
+
+/// Default LZ4 Frame options matching `/opt/homebrew/bin/lz4` defaults
+/// (level 1, 4 MiB independent blocks, content checksum enabled).
+pub fn FrameOptions.default() -> FrameOptions {
+    FrameOptions {}
+}
+
+/// Summary returned by `validate_frame`.
+@derive(Copy, Eq, Show)
+pub struct FrameSummary {
+    pub frames: u64
+    pub skippable_frames: u64
+    pub blocks: u64
+    pub uncompressed_bytes: u64
+}
+
+/// Build an LZ4 skippable frame (`0x184D2A50 | (user_id & 0x0F)`).
+pub fn make_skippable_frame(user_id: u8, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8 + payload.len())
+    let magic = LZ4F_SKIPPABLE_BASE | (user_id & 0x0F).to_u32()
+    out.push_u32_le(magic)
+    out.push_u32_le(payload.len().to_u32())
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Compress `src` into a complete LZ4 Frame Format v1.6.1 stream.
+pub fn compress_frame(src: [u8], opts: FrameOptions) -> Vec<u8> {
+    let max_block = opts.block_size.max_bytes()
+    let est_cap = src.len() + (src.len() / 255) + 64
+    let out = std.bytes.Bytes.with_capacity(est_cap)
+
+    // 1. Magic number (4 bytes LE)
+    out.push_u32_le(LZ4F_MAGIC)
+
+    // 2. Frame descriptor (FLG, BD, optional Content Size)
+    let desc_start = out.len()
+    let flg: u8 = 0x40 // Version 01
+        | (if opts.block_independent { 0x20 } else { 0 })
+        | (if opts.block_checksum { 0x10 } else { 0 })
+        | (if opts.content_size { 0x08 } else { 0 })
+        | (if opts.content_checksum { 0x04 } else { 0 })
+    let bd: u8 = opts.block_size.bd_id() << 4
+
+    out.push_byte(flg)
+    out.push_byte(bd)
+    if opts.content_size {
+        out.push_u64_le(src.len())
+    }
+
+    // 3. Header checksum: second byte of xxHash32(descriptor, 0)
+    let hc_hash = xxh32(out.view_range(desc_start, out.len()), 0)
+    let hc = ((hc_hash >> 8) & 0xFF).to_u8()
+    out.push_byte(hc)
+
+    // 4. Data blocks
+    let content_hasher = Xxh32.new(0)
+    let pos: u64 = 0
+    while pos < src.len() {
+        let end = std.num.min(pos + max_block, src.len())
+        let chunk = src[pos..end]
+        if opts.content_checksum {
+            content_hasher.update(chunk)
+        }
+
+        let comp = compress_block_for_level(chunk, opts.level)
+        if comp.len() < chunk.len() {
+            out.push_u32_le(comp.len().to_u32())
+            out.push_bytes(comp)
+            if opts.block_checksum {
+                out.push_u32_le(xxh32(comp, 0))
+            }
+        } else {
+            // Incompressible block: store raw with bit 31 set
+            out.push_u32_le(chunk.len().to_u32() | LZ4F_BLOCK_UNCOMPRESSED_FLAG)
+            out.push_bytes(chunk)
+            if opts.block_checksum {
+                out.push_u32_le(xxh32(chunk, 0))
+            }
+        }
+
+        pos = end
+    }
+
+    // 5. EndMark (4 zero bytes)
+    out.push_u32_le(LZ4F_ENDMARK)
+
+    // 6. Optional content checksum (4 bytes LE)
+    if opts.content_checksum {
+        out.push_u32_le(content_hasher.digest())
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn decompress_frame_into(src: [u8], mut out: std.bytes.Bytes) -> Result<FrameSummary, Lz4Error> {
+    let src_len = src.len()
+    if src_len == 0 {
+        return .Err(.TruncatedInput)
+    }
+
+    let pos: u64 = 0
+    let frames: u64 = 0
+    let skippable_frames: u64 = 0
+    let blocks: u64 = 0
+    let out_start = out.len()
+    let content_hasher = Xxh32.new(0)
+
+    while pos < src_len {
+        if src_len - pos < 4 {
+            return .Err(.TruncatedInput)
+        }
+        let magic = std.bytes.load_u32_le(src, pos)
+        pos += 4
+
+        // Skippable frame: 0x184D2A50..=0x184D2A5F
+        if (magic & LZ4F_SKIPPABLE_MASK) == LZ4F_SKIPPABLE_BASE {
+            if src_len - pos < 4 {
+                return .Err(.TruncatedInput)
+            }
+            let skip_len = std.bytes.load_u32_le(src, pos).to_u64()
+            pos += 4
+            if skip_len > src_len - pos {
+                return .Err(.TruncatedInput)
+            }
+            pos += skip_len
+            skippable_frames += 1
+            continue
+        }
+
+        if magic != LZ4F_MAGIC {
+            return .Err(.MalformedMagic { magic })
+        }
+
+        // Parse Frame Descriptor
+        let desc_start = pos
+        if src_len - pos < 3 {
+            return .Err(.TruncatedInput)
+        }
+        let flg = src[pos]
+        let bd = src[pos + 1]
+        pos += 2
+
+        let version = (flg >> 6) & 0x03
+        if version != 1 {
+            return .Err(.UnsupportedVersion { version })
+        }
+        if (flg & 0x02) != 0 {
+            return .Err(.ReservedFlagSet { byte: flg })
+        }
+        if (bd & 0x8F) != 0 {
+            return .Err(.ReservedFlagSet { byte: bd })
+        }
+
+        let b_indep = (flg & 0x20) != 0
+        let b_checksum = (flg & 0x10) != 0
+        let has_c_size = (flg & 0x08) != 0
+        let c_checksum = (flg & 0x04) != 0
+        let has_dict_id = (flg & 0x01) != 0
+
+        let bs_id = (bd >> 4) & 0x07
+        let max_block_bytes = match BlockSize.from_id(bs_id) {
+            .Ok(bs) => bs.max_bytes(),
+            .Err(e) => return .Err(e),
+        }
+
+        let expected_c_size: u64 = 0
+        if has_c_size {
+            if src_len - pos < 8 {
+                return .Err(.TruncatedInput)
+            }
+            expected_c_size = std.bytes.load_u64_le(src, pos)
+            pos += 8
+            let reserve_cap = std.num.min(expected_c_size, std.num.max(src_len * 32, 4_194_304))
+            out.reserve(reserve_cap)
+        }
+
+        if has_dict_id {
+            if src_len - pos < 4 {
+                return .Err(.TruncatedInput)
+            }
+            pos += 4
+        }
+
+        let desc_end = pos
+        if src_len - pos < 1 {
+            return .Err(.TruncatedInput)
+        }
+        let expected_hc = src[pos]
+        pos += 1
+
+        let actual_hc = ((xxh32(src[desc_start..desc_end], 0) >> 8) & 0xFF).to_u8()
+        if actual_hc != expected_hc {
+            return .Err(.HeaderChecksumMismatch { expected: expected_hc, actual: actual_hc })
+        }
+
+        // Decode data blocks until EndMark
+        let frame_out_start = out.len()
+        content_hasher.reset(0)
+
+        loop {
+            if src_len - pos < 4 {
+                return .Err(.TruncatedInput)
+            }
+            let block_hdr = std.bytes.load_u32_le(src, pos)
+            pos += 4
+
+            if block_hdr == LZ4F_ENDMARK {
+                break
+            }
+
+            let is_uncompressed = (block_hdr & LZ4F_BLOCK_UNCOMPRESSED_FLAG) != 0
+            let block_size = (block_hdr & LZ4F_BLOCK_SIZE_MASK).to_u64()
+            if block_size > max_block_bytes {
+                return .Err(.BlockTooLarge { size: block_size, max_size: max_block_bytes })
+            }
+            if block_size > src_len - pos {
+                return .Err(.TruncatedInput)
+            }
+
+            let block_start_in = pos
+            let block_end_in = pos + block_size
+            pos = block_end_in
+
+            if b_checksum {
+                if src_len - pos < 4 {
+                    return .Err(.TruncatedInput)
+                }
+                let expected_bcrc = std.bytes.load_u32_le(src, pos)
+                pos += 4
+                let actual_bcrc = xxh32(src[block_start_in..block_end_in], 0)
+                if actual_bcrc != expected_bcrc {
+                    return .Err(.BlockChecksumMismatch { expected: expected_bcrc, actual: actual_bcrc })
+                }
+            }
+
+            let block_out_start = out.len()
+            if is_uncompressed {
+                if block_size > 0 {
+                    out.push_bytes(src[block_start_in..block_end_in])
+                }
+            } else {
+                let history_start = if b_indep { block_out_start } else { frame_out_start }
+                match decompress_block_into(src[block_start_in..block_end_in], mut out, max_block_bytes, history_start) {
+                    .Ok(_) => {},
+                    .Err(e) => return .Err(e),
+                }
+            }
+
+            if c_checksum {
+                content_hasher.update(out.view_range(block_out_start, out.len()))
+            }
+            blocks += 1
+        }
+
+        if c_checksum {
+            if src_len - pos < 4 {
+                return .Err(.TruncatedInput)
+            }
+            let expected_ccrc = std.bytes.load_u32_le(src, pos)
+            pos += 4
+            let actual_ccrc = content_hasher.digest()
+            if actual_ccrc != expected_ccrc {
+                return .Err(.ContentChecksumMismatch { expected: expected_ccrc, actual: actual_ccrc })
+            }
+        }
+
+        if has_c_size {
+            let actual_c_size = out.len() - frame_out_start
+            if actual_c_size != expected_c_size {
+                return .Err(.ContentSizeMismatch { expected: expected_c_size, actual: actual_c_size })
+            }
+        }
+
+        frames += 1
+    }
+
+    let total_out = out.len() - out_start
+    .Ok(FrameSummary {
+        frames,
+        skippable_frames,
+        blocks,
+        uncompressed_bytes: total_out,
+    })
+}
+
+/// Decompress one or more concatenated LZ4 frames (including skippable frames).
+pub fn decompress_frame(src: [u8]) -> Result<Vec<u8>, Lz4Error> {
+    let init_cap = std.num.min(std.num.max(src.len() * 4, 256), 67_108_864)
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    match decompress_frame_into(src, mut out) {
+        .Ok(_) => .Ok(std.bytes.Bytes.into_vec(move out)),
+        .Err(e) => .Err(e),
+    }
+}
+
+/// Decompress and verify integrity of an LZ4 frame stream, returning a summary.
+pub fn validate_frame(src: [u8]) -> Result<FrameSummary, Lz4Error> {
+    let init_cap = std.num.min(std.num.max(src.len() * 4, 256), 67_108_864)
+    let out = std.bytes.Bytes.with_capacity(init_cap)
+    decompress_frame_into(src, mut out)
+}

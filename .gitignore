@@ -1,0 +1,6 @@
+/blood-lz4
+/blood-lz4.tmp
+.blood/
+__pycache__/
+*.pyc
+.DS_Store

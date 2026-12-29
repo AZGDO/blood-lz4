@@ -1,0 +1,390 @@
+namespace lz4
+
+const VERSION_STR: str = "blood-lz4 0.1.0 (pure Blood LZ4 Frame/Block/HC + xxHash32)"
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Auto
+    Compress
+    Decompress
+    Test
+}
+
+priv struct CliConfig {
+    mode: Mode = .Auto
+    to_stdout: bool = false
+    force: bool = false
+    raw_block: bool = false
+    skippable_meta: Option<str> = .None
+    help: bool = false
+    version: bool = false
+    opts: FrameOptions = FrameOptions {}
+    in_path: Option<str> = .None
+    out_path: Option<str> = .None
+}
+
+priv struct CliError {
+    msg: str
+}
+
+priv fn usage_text() -> str {
+    """
+    blood-lz4 0.1.0 - Pure-Blood LZ4 Frame/Block/HC compression engine + xxHash32
+    Usage:
+      blood-lz4 [OPTIONS] [INPUT [OUTPUT]]
+
+    Modes:
+      -z, --compress        Force compression
+      -d, --decompress      Decompress (default when INPUT ends with .lz4)
+      -t, --test            Test compressed frame integrity
+      -c, --stdout          Write output to standard output
+      -f, --force           Overwrite output file without error
+
+    Compression options:
+      -1..-2                Fast LZ4 compression (default: -1)
+      -3..-12, --best       High-compression LZ4-HC (hash-chain + lazy matching)
+      --fast                Same as -1
+      -B4..-B7              Block max size: 4=64KB, 5=256KB, 6=1MB, 7=4MB (default: -B7)
+      -BX, --block-checksum Enable per-block xxHash32 checksums
+      -BI, -BD              Independent (default) or dependent block flag
+      --content-size        Store original uncompressed size in frame header
+      --no-frame-crc        Disable end-of-frame xxHash32 content checksum
+      --raw-block           Compress/decompress a raw LZ4 block without framing
+      --skippable=TEXT      Prepend a standard 0x184D2A50 skippable metadata frame
+
+    General:
+      -h, --help            Display this help and exit
+      -V, --version         Display version and exit
+    """
+}
+
+priv fn parse_cli(argv: [str]) -> Result<CliConfig, CliError> {
+    let cfg = CliConfig {}
+    let end_of_flags = false
+    let pos_count: u64 = 0
+
+    for i in 0..argv.len() {
+        let arg = argv[i]
+        if end_of_flags || arg == "-" || !arg.starts_with("-") {
+            if pos_count == 0 {
+                cfg.in_path = .Some(arg.clone())
+                pos_count = 1
+            } else if pos_count == 1 {
+                cfg.out_path = .Some(arg.clone())
+                pos_count = 2
+            } else {
+                return .Err(CliError { msg: "unexpected extra operand: $arg" })
+            }
+            continue
+        }
+
+        if arg == "--" {
+            end_of_flags = true
+            continue
+        }
+
+        // Long options
+        if arg.starts_with("--") {
+            if arg == "--help" {
+                cfg.help = true
+            } else if arg == "--version" {
+                cfg.version = true
+            } else if arg == "--stdout" || arg == "--to-stdout" {
+                cfg.to_stdout = true
+            } else if arg == "--decompress" || arg == "--uncompress" {
+                cfg.mode = .Decompress
+            } else if arg == "--compress" {
+                cfg.mode = .Compress
+            } else if arg == "--test" {
+                cfg.mode = .Test
+            } else if arg == "--force" {
+                cfg.force = true
+            } else if arg == "--content-size" {
+                cfg.opts.content_size = true
+            } else if arg == "--no-frame-crc" {
+                cfg.opts.content_checksum = false
+            } else if arg == "--block-checksum" {
+                cfg.opts.block_checksum = true
+            } else if arg == "--fast" {
+                cfg.opts.level = 1
+            } else if arg == "--best" {
+                cfg.opts.level = 12
+            } else if arg == "--raw-block" {
+                cfg.raw_block = true
+            } else if arg.starts_with("--skippable=") {
+                let meta: view str = arg[12..arg.len()]
+                cfg.skippable_meta = .Some(meta.to_owned())
+            } else {
+                return .Err(CliError { msg: "unknown option: $arg" })
+            }
+            continue
+        }
+
+        // Short / grouped options starting with single '-'
+        let bytes: [u8] = arg
+        let j: u64 = 1
+        while j < bytes.len() {
+            let ch = bytes[j]
+            if ch == 'h' || ch == 'H' {
+                cfg.help = true
+                j += 1
+            } else if ch == 'V' {
+                cfg.version = true
+                j += 1
+            } else if ch == 'c' {
+                cfg.to_stdout = true
+                j += 1
+            } else if ch == 'd' {
+                cfg.mode = .Decompress
+                j += 1
+            } else if ch == 'z' {
+                cfg.mode = .Compress
+                j += 1
+            } else if ch == 't' {
+                cfg.mode = .Test
+                j += 1
+            } else if ch == 'f' {
+                cfg.force = true
+                j += 1
+            } else if ch == 'k' || ch == 'q' || ch == 'v' {
+                // Compatibility flags accepted cleanly (preserve source / quiet / verbose)
+                j += 1
+            } else if ch == 'B' {
+                j += 1
+                if j >= bytes.len() {
+                    return .Err(CliError { msg: "missing parameter after -B (expected 4..7, X, I, or D)" })
+                }
+                let sub = bytes[j]
+                if sub == '4' {
+                    cfg.opts.block_size = .K64
+                } else if sub == '5' {
+                    cfg.opts.block_size = .K256
+                } else if sub == '6' {
+                    cfg.opts.block_size = .M1
+                } else if sub == '7' {
+                    cfg.opts.block_size = .M4
+                } else if sub == 'X' {
+                    cfg.opts.block_checksum = true
+                } else if sub == 'I' {
+                    cfg.opts.block_independent = true
+                } else if sub == 'D' {
+                    cfg.opts.block_independent = false
+                } else {
+                    return .Err(CliError { msg: "invalid -B flag in option: $arg" })
+                }
+                j += 1
+            } else if ch >= '0' && ch <= '9' {
+                let lvl: u32 = 0
+                while j < bytes.len() && bytes[j] >= '0' && bytes[j] <= '9' {
+                    let digit = (bytes[j] - '0').to_u32()
+                    if lvl < 100 {
+                        lvl = lvl * 10 + digit
+                    }
+                    j += 1
+                }
+                if lvl < 1 || lvl > 12 {
+                    return .Err(CliError { msg: "compression level must be between 1 and 12 (got $lvl)" })
+                }
+                cfg.opts.level = lvl
+            } else {
+                return .Err(CliError { msg: "unknown short option in: $arg" })
+            }
+        }
+    }
+
+    .Ok(cfg)
+}
+
+priv fn strip_lz4_suffix(path: str) -> Option<str> {
+    if path.ends_with(".lz4") && path.len() > 4 {
+        let stem: view str = path[0..(path.len() - 4)]
+        .Some(stem.to_owned())
+    } else {
+        .None
+    }
+}
+
+priv fn read_input_bytes(in_path: Option<str>) -> Vec<u8> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match in_path {
+        .None => std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(std.u64.MAX)?),
+        .Some(p) => {
+            if p == "-" || p == "stdin" {
+                std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(std.u64.MAX)?)
+            } else {
+                std.sys.Fs.read(p)?
+            }
+        },
+    }
+}
+
+priv fn write_stdout_str(s: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        0
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("blood-lz4: failed to write '$path': $kind")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let argv = std.os.args()
+    let cfg = match parse_cli(argv) {
+        .Ok(c) => c,
+        .Err(CliError { msg }) => {
+            std.sys.Stdio.eprintln("blood-lz4: $msg")
+            return 2
+        },
+    }
+
+    if cfg.help {
+        return write_stdout_str(usage_text())
+    }
+    if cfg.version {
+        return write_stdout_str("$VERSION_STR\n")
+    }
+
+    // Resolve effective mode
+    let effective_mode = match cfg.mode {
+        .Auto => {
+            match cfg.in_path {
+                .Some(p) if p.ends_with(".lz4") => Mode.Decompress,
+                _ => Mode.Compress,
+            }
+        },
+        m => m,
+    }
+
+    // Read input payload
+    let input = try {
+        read_input_bytes(cfg.in_path)?
+    } catch {
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("blood-lz4: failed to read '$path': $kind")
+            return 1
+        },
+    }
+
+    // Test mode: verify integrity and discard output
+    if effective_mode is .Test {
+        match validate_frame(input) {
+            .Ok(_) => return 0,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("blood-lz4: integrity check failed: ${e.message()}")
+                return 1
+            },
+        }
+    }
+
+    // Produce output bytes
+    let output: Vec<u8> = match effective_mode {
+        .Compress => {
+            if cfg.raw_block {
+                compress_block_for_level(input, cfg.opts.level)
+            } else {
+                let frame = compress_frame(input, cfg.opts)
+                match cfg.skippable_meta {
+                    .None => frame,
+                    .Some(meta) => {
+                        let meta_bytes: [u8] = meta
+                        let skip = make_skippable_frame(0, meta_bytes)
+                        let combined = std.bytes.Bytes.with_capacity(skip.len() + frame.len())
+                        combined.push_bytes(skip)
+                        combined.push_bytes(frame)
+                        std.bytes.Bytes.into_vec(move combined)
+                    },
+                }
+            }
+        },
+        .Decompress => {
+            let decoded = if cfg.raw_block {
+                let cap = std.num.max(input.len() * 256, 67_108_864)
+                decompress_block(input, cap)
+            } else {
+                decompress_frame(input)
+            }
+            match decoded {
+                .Ok(data) => data,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("blood-lz4: decompression failed: ${e.message()}")
+                    return 1
+                },
+            }
+        },
+        _ => [],
+    }
+
+    // Resolve destination (stdout vs file)
+    let dest_file: Option<str> = if cfg.to_stdout {
+        .None
+    } else {
+        match cfg.out_path {
+            .Some(p) => {
+                if p == "-" || p == "stdout" {
+                    .None
+                } else {
+                    .Some(p.clone())
+                }
+            },
+            .None => {
+                match cfg.in_path {
+                    .None => .None,
+                    .Some(in_p) => {
+                        if in_p == "-" || in_p == "stdin" {
+                            .None
+                        } else if effective_mode is .Compress {
+                            .Some("${in_p}.lz4")
+                        } else {
+                            match strip_lz4_suffix(in_p) {
+                                .Some(stem) => .Some(stem),
+                                .None => {
+                                    std.sys.Stdio.eprintln("blood-lz4: cannot determine output filename for '$in_p' (pass output path or -c)")
+                                    return 2
+                                },
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    // Write output
+    match dest_file {
+        .None => {
+            try {
+                std.sys.Stdio.write_out(output)?
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("blood-lz4: failed to write '$path': $kind")
+                    return 1
+                },
+            }
+        },
+        .Some(out_p) => {
+            if !cfg.force {
+                let already_exists = try {
+                    std.sys.Fs.exists(out_p)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if already_exists {
+                    std.sys.Stdio.eprintln("blood-lz4: output file '$out_p' already exists (pass -f to overwrite)")
+                    return 1
+                }
+            }
+            try {
+                std.sys.Fs.write(out_p, output)?
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("blood-lz4: failed to write '$path': $kind")
+                    return 1
+                },
+            }
+        },
+    }
+
+    0
+}
